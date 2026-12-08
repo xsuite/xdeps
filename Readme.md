@@ -81,3 +81,34 @@ A `Ref` of a cointainer can be assigned to a value. In this case the value is as
 
 
 
+
+## Transfer fixed responses and cached SVDs
+
+An optimizer can export its response without retaining actions, variable
+containers or target objects:
+
+```python
+saved_response = optimizer.response.to_dict(include_svd=True)
+other_optimizer.set_response(saved_response)
+```
+
+The dictionary contains the raw matrix, row/column labels, target transformations,
+weights, knob scales, active selections, metadata and optional thin SVD factors.
+`include_svd=True` computes the current weighted SVD if it is not cached yet;
+the default `False` exports the raw response without decomposition. Numerical
+arrays are shared, so treat the exported data as read-only. For disk persistence,
+store arrays separately with NumPy and the remaining metadata as JSON.
+
+Import binds the response to the new optimizer. Labels/order and target log
+transformations must match. If factors are included, weights/scales and active
+selections must also match, otherwise `ResponseMismatchError` is raised.
+Without factors, new weights and active selections are allowed. The caller must
+ensure the physical meaning of the observables and response is unchanged;
+labels cannot verify arbitrary actions or model changes.
+
+`ResponseMatrix.from_dict(saved_response, optimizer=other_optimizer)` also
+constructs a bound response explicitly. Imported factors can be read-only memory
+maps and are reused without decomposition; later weight or activation changes
+retain the usual SVD invalidation behavior. Import validates shapes, finite
+factors and singular-value ordering, but deliberately avoids reconstructing the
+matrix or checking orthogonality. Optimizer cutoffs remain independently adjustable.

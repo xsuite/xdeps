@@ -248,3 +248,117 @@ def test_run_jacobian_preserves_return_and_step_behavior():
     assert opt.get_knob_values() == {0: 0.0}
     assert opt.run_jacobian(n_steps=1) is None
     assert opt.get_knob_values()[0] == pytest.approx(1.)
+
+
+@pytest.mark.parametrize('inactive', [False, True, 'all_targets', 'all_knobs'])
+def test_response_data_rebinds_to_new_optimizer_without_decomposition(monkeypatch, inactive):
+    matrix = np.array([[2., 1.], [1., 3.], [1., -1.]])
+    def build():
+        opt = make_optimizer(lambda x: matrix @ x, target=(1., 2., 0.))
+        for target, weight in zip(opt.targets, [3., .2, 5.]):
+            target.weight = weight
+        for vary, weight in zip(opt.vary, [.1, 4.]):
+            vary.weight = weight
+        if inactive is True:
+            opt.targets[2].active = opt.vary[1].active = False
+        elif inactive == 'all_targets':
+            for target in opt.targets:
+                target.active = False
+        elif inactive == 'all_knobs':
+            for vary in opt.vary:
+                vary.active = False
+        return opt
+    original = build()
+    original.set_response(matrix)
+    data = original.response.to_dict(include_svd=True)
+    imported = build()
+    def unexpected(*args, **kwargs):
+        pytest.fail('Import decomposed or evaluated the response')
+    with monkeypatch.context() as patch:
+        patch.setattr(np.linalg, 'svd', unexpected)
+        for action in imported.actions:
+            patch.setattr(action, 'run', unexpected)
+        imported.set_response(data)
+        svd = imported.response.svd
+        assert svd.rank == original.response.svd.rank
+        assert svd.cond == original.response.svd.cond
+        np.testing.assert_array_equal(imported.response.matrix, matrix)
+        if inactive not in ('all_targets', 'all_knobs'):
+            rhs = np.arange(svd.matrix.shape[0], dtype=float)
+            np.testing.assert_allclose(svd.lstsq(rhs), original.response.svd.lstsq(rhs))
+            # Exercise the optimizer's actual solve, not only SVD.lstsq().
+            imported.run_lstsq(action_results=[[0., 0., 0.]], tag_outcome=False)
+            assert imported.response.svd is svd
+        else:
+            assert svd.empty
+    imported.targets[0].weight *= 2
+    if inactive not in ('all_targets', 'all_knobs'):
+        assert imported.response.svd is not svd
+
+
+@pytest.mark.parametrize('change', ['rows', 'columns', 'log', 'target_weight', 'knob_weight',
+                                     'target_active', 'knob_active'])
+def test_import_rejects_incompatible_layout_without_replacing_response(change):
+    opt = make_optimizer(lambda x: x)
+    opt.set_response(np.eye(2))
+    data = opt.response.to_dict(include_svd=True)
+    other = make_optimizer(lambda x: x)
+    other.set_response(2*np.eye(2))
+    previous = other.response
+    if change in ('rows', 'columns'):
+        data['layout'][change].reverse()
+    elif change == 'log':
+        other.targets[0].optimize_log = True
+    elif change == 'target_weight':
+        other.targets[0].weight *= 2
+    elif change == 'knob_weight':
+        other.vary[0].weight *= 2
+    elif change == 'target_active':
+        other.targets[0].active = False
+    else:
+        other.vary[0].active = False
+    with pytest.raises(xd.ResponseMismatchError, match='differ'):
+        other.set_response(data)
+    assert other.response is previous
+
+
+def test_raw_response_export_is_lazy_and_allows_new_weights(monkeypatch):
+    opt = make_optimizer(lambda x: x)
+    opt.set_response(np.eye(2))
+    monkeypatch.setattr(np.linalg, 'svd', lambda *a, **k: pytest.fail('Unexpected SVD'))
+    data = opt.response.to_dict()
+    assert 'svd' not in data
+    other = make_optimizer(lambda x: x, x0=(.1, .2), target=(3., 4.))
+    other.targets[0].weight = 3.
+    other.vary[1].active = False
+    other.set_response(data)
+    np.testing.assert_array_equal(other.response.matrix, np.eye(2))
+    assert other.response.reference_knobs == opt.response.reference_knobs
+
+
+def test_response_data_roundtrip_with_memmapped_factors(tmp_path, monkeypatch):
+    import json
+    matrix = np.diag([1., 1e-5])
+    opt = make_optimizer(lambda x: matrix @ x)
+    opt.set_response(matrix)
+    data = opt.response.to_dict(include_svd=True)
+    data['metadata'] = dict(source='clean model')
+    np.save(tmp_path/'matrix.npy', data.pop('matrix'))
+    for key in ('U', 's', 'Vh'):
+        np.save(tmp_path/f'{key}.npy', data['svd'].pop(key))
+    data = json.loads(json.dumps(data))
+    data['matrix'] = np.load(tmp_path/'matrix.npy', mmap_mode='r')
+    for key in ('U', 's', 'Vh'):
+        data['svd'][key] = np.load(tmp_path/f'{key}.npy', mmap_mode='r')
+    monkeypatch.setattr(np.linalg, 'svd', lambda *a, **k: pytest.fail('Unexpected SVD'))
+    other = make_optimizer(lambda x: matrix @ x)
+    restored = xd.ResponseMatrix.from_dict(data, optimizer=other)
+    other.set_response(restored)
+    svd = other.response.svd
+    assert svd is restored.svd
+    assert np.shares_memory(svd.U, data['svd']['U'])
+    assert not svd.U.flags.writeable
+    assert other.response.metadata == dict(source='clean model')
+    np.testing.assert_allclose(svd.lstsq([1., 1.], rcond=1e-3), [1., 0.])
+    np.testing.assert_allclose(svd.lstsq([1., 1.], rcond=1e-8), [1., 1e5])
+    np.testing.assert_allclose(svd.lstsq([1., 1.], sing_val_cutoff=1), [1., 0.])
