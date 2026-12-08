@@ -834,12 +834,16 @@ class Optimize:
     def set_response(self, response):
         """Install a fixed residual/knob derivative, or None to reset.
 
-        Accepts a ResponseMatrix built for this optimizer or an array in full
-        target/vary order. Derivatives include target transformations, but not
-        target weights or knob scaling. Existing step/solve SVD controls apply.
+        Accepts a ResponseMatrix built for this optimizer, an array in full
+        target/vary order, or a dictionary exported by ResponseMatrix.to_dict().
+        Dictionary import binds the response and reuses included SVD factors.
+        Derivatives include target transformations, but not target weights or
+        knob scaling. Existing step/solve SVD controls apply.
         """
         if response is not None:
-            if not isinstance(response, ResponseMatrix):
+            if isinstance(response, dict):
+                response = ResponseMatrix.from_dict(response, self)
+            elif not isinstance(response, ResponseMatrix):
                 response = ResponseMatrix(response, self)
             response._validate(self._err)
         if getattr(self._err, 'use_tpsa', False) and response is not None:

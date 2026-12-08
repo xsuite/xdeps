@@ -43,3 +43,25 @@ def test_svd_lstsq_cutoff():
 
     assert np.allclose(x, x_expected)
     assert np.allclose(x2, x_expected)
+
+def test_import_factors_matches_solve_without_decomposition(monkeypatch):
+    import pytest
+    matrix = np.array([[1., 3., 2.], [2., -1., 1.]])
+    original = SVD(matrix)
+    monkeypatch.setattr(np.linalg, 'svd', lambda *a, **k: pytest.fail('Unexpected decomposition'))
+    restored = SVD.from_factors(matrix, original.U, original.s, original.Vh)
+    for rhs in (np.array([2., 3.]), np.array([[1., 2.], [3., 4.]])):
+        np.testing.assert_allclose(restored.lstsq(rhs), original.lstsq(rhs))
+    assert restored.rank == original.rank and restored.cond == original.cond
+
+
+def test_import_rejects_malformed_factors():
+    import pytest
+    matrix = np.eye(2)
+    with pytest.raises(ValueError, match='shape'):
+        SVD.from_factors(matrix, np.eye(3), [1., 1.], np.eye(2))
+    with pytest.raises(ValueError, match='finite'):
+        SVD.from_factors(matrix, np.eye(2), [np.nan, 1.], np.eye(2))
+    for singular_values in ([1., -1.], [1., 2.]):
+        with pytest.raises(ValueError, match='nonnegative and descending'):
+            SVD.from_factors(matrix, np.eye(2), singular_values, np.eye(2))

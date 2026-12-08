@@ -27,21 +27,49 @@ class SVD:
         self.empty = matrix.size == 0
         if not self.empty:
             self.U, self.s, self.Vh = np.linalg.svd(matrix, full_matrices=False)
-            if self.s[-1] < 1e-16:
-                self.cond = np.inf
-            else:
-                self.cond = self.s[0] / self.s[-1]
-            # Reuse the decomposition (matrix_rank would perform a second SVD).
-            rank_tol = self.s[0] * max(matrix.shape) * np.finfo(self.s.dtype).eps
-            self.rank = int(np.count_nonzero(self.s > rank_tol))
-            if sing_val_cutoff is None:
-                self.sing_val_cutoff = len(self.s)
-            else:
-                self.sing_val_cutoff = sing_val_cutoff
-        else:
-            self.cond = -1
-            self.rank = -1
+        self._update_rank_and_condition(sing_val_cutoff)
+
+    @classmethod
+    def from_factors(cls, matrix, U, s, Vh, *, rcond=1e-14, sing_val_cutoff=None):
+        """Restore a real thin SVD without decomposing or reconstructing the matrix.
+
+        Shapes, finite values and descending nonnegative singular values are
+        checked. The caller must ensure the factors actually describe matrix;
+        no expensive matrix product or orthogonality check is performed.
+        Factors are shared as read-only views, including memory-mapped arrays.
+        """
+        if any(np.iscomplexobj(value) for value in (matrix, U, s, Vh)):
+            raise ValueError('Imported SVD matrix and factors must be real')
+        result = cls.__new__(cls)
+        result.matrix = np.asarray(matrix)
+        result.rcond = rcond
+        result.empty = result.matrix.size == 0
+        if result.matrix.ndim != 2:
+            raise ValueError('SVD matrix must be two-dimensional')
+        m, n = result.matrix.shape
+        k = min(m, n)
+        factors = [np.asanyarray(value, dtype=float).view() for value in (U, s, Vh)]
+        for factor, shape in zip(factors, ((m, k), (k,), (k, n))):
+            if factor.shape != shape:
+                raise ValueError(f'SVD factor shape {factor.shape}; expected {shape}')
+            if not np.all(np.isfinite(factor)):
+                raise ValueError('SVD factors must contain only finite values')
+            factor.flags.writeable = False
+        result.U, result.s, result.Vh = factors
+        if np.any(result.s < 0) or np.any(np.diff(result.s) > 0):
+            raise ValueError('Singular values must be nonnegative and descending')
+        result._update_rank_and_condition(sing_val_cutoff)
+        return result
+
+    def _update_rank_and_condition(self, sing_val_cutoff):
+        if self.empty:
+            self.cond = self.rank = -1
             self.sing_val_cutoff = None
+        else:
+            self.cond = np.inf if self.s[-1] < 1e-16 else self.s[0] / self.s[-1]
+            rank_tol = self.s[0] * max(self.matrix.shape) * np.finfo(self.s.dtype).eps
+            self.rank = int(np.count_nonzero(self.s > rank_tol))
+            self.sing_val_cutoff = len(self.s) if sing_val_cutoff is None else sing_val_cutoff
 
     def lstsq(self, b, rcond = None, sing_val_cutoff = None):
         """
