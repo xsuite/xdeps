@@ -1,5 +1,7 @@
 import ast
 import math
+import runpy
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -335,6 +337,26 @@ def test_refcount():
     ref_count.remove('b')
     assert 'a' not in ref_count
     assert ref_count['b'] == 2
+
+
+@pytest.mark.parametrize('pure_python', [False, True])
+def test_ref_methods(pure_python):
+    manager = tasks.Manager()
+    variables = manager.ref({'a': 2., 'b': 0.}, 'vars')
+    variables['b'] = 3 * variables['a']
+    ref = variables['b']
+
+    if pure_python:
+        source = Path(refs.__file__).with_name('refs.py')
+        ref_methods = runpy.run_path(str(source))['RefMethods'](ref)
+    else:
+        ref_methods = ref.xdeps
+
+    assert ref_methods.manager is manager
+    assert ref_methods.expr is ref._expr
+    assert ref_methods.value == 6.
+    variables['a'] = 4.
+    assert ref_methods.value == 12.
 
 
 def test_cythonized():
