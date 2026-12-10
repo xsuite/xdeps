@@ -441,7 +441,7 @@ class RefMethods:
 
     _ref = cython.declare(object, visibility='readonly', value=None)
 
-    def __cinit__(self, ref):
+    def __init__(self, ref):
         self._ref = ref
 
     def info(self, limit=10):
