@@ -906,16 +906,37 @@ class Optimize:
         return ResponseMatrix(matrix, self,
                               metadata={'method': getattr(method, '__name__', method)})
 
-    def _compute_lstsq_step(self, *, action_results=None, rcond=None,
-                           sing_val_cutoff=None, knob_regularization_weight=0.):
-        """Compute the physical-knob increment used internally by run_lstsq.
+    def compute_lstsq_step(self, *, action_results=None, rcond=None,
+                           sing_val_cutoff=None, knob_regularization_weight=0.,
+                           knob_regularization_target=None):
+        """Return the proposed physical increments in vary order without applying them.
 
-        Target evaluation supplies weighted residuals. Apply active masks and
-        SVD cutoffs here; run_lstsq handles step scaling, limits and application.
+        The options match run_lstsq. This returns the direction before step
+        scaling and limits. With a fixed response and supplied action_results
+        the solve runs no actions or derivative probes.
+
+        For a positive regularization weight, the SVD solves for the new
+        offset from knob_regularization_target in scaled coordinates. The
+        cutoffs apply to this offset. Inactive knobs have zero increment.
         """
+        _validate_knob_regularization_weight(knob_regularization_weight)
         if rcond is None:
             rcond = self.rcond
-        x = self._err._get_x()
+        knobs = np.asarray(self._extract_knob_values(), dtype=float)
+        x = self._err._knobs_to_x(knobs)
+        offset = None
+        if knob_regularization_target is not None and knob_regularization_weight > 0:
+            reference = knob_regularization_target
+            if isinstance(reference, dict):
+                try:
+                    reference = [reference[vv.name] for vv in self.vary]
+                except KeyError as exc:
+                    raise ValueError(f'Missing knob_regularization_target for {exc}') from exc
+            reference = np.asarray(reference, dtype=float)
+            if reference.shape not in ((), knobs.shape) or not np.all(np.isfinite(reference)):
+                raise ValueError('knob_regularization_target must be finite and '
+                                 'scalar or in full vary order')
+            offset = self._err._knobs_to_x(knobs - reference)
         if action_results is not None and self.response is None:
             raise ValueError('Supplied action_results require a fixed response')
         residuals = self._err(return_scalar=False, zero_if_met=False,
@@ -933,15 +954,21 @@ class Optimize:
         if not np.any(inputs) or not np.any(outputs):
             raise ValueError('At least one active vary and target are required')
         svd = self.solver._get_svd(jac, inputs, outputs)
+        rhs = -residuals[outputs]
+        if offset is not None:
+            # Solve for the final offset, then convert it back to a step.
+            rhs += svd.matrix @ offset[inputs]
         direction = np.zeros(len(self.vary))
-        direction[inputs] = -svd.lstsq(
-            residuals[outputs], rcond=rcond, sing_val_cutoff=sing_val_cutoff,
+        direction[inputs] = svd.lstsq(
+            rhs, rcond=rcond, sing_val_cutoff=sing_val_cutoff,
             knob_regularization_weight=knob_regularization_weight)
+        if offset is not None:
+            direction[inputs] -= offset[inputs]
         return self._err._x_to_knobs(direction)
 
     def run_lstsq(self, action_results=None, *, rcond=None,
                   sing_val_cutoff=None, step_scale=1.0, tag_outcome=True,
-                  knob_regularization_weight=0.):
+                  knob_regularization_weight=0., knob_regularization_target=None):
         """Calculate and apply one linear correction, optionally tag its outcome.
 
         Supplied action_results is a dictionary keyed by action, or a list/tuple
@@ -953,10 +980,14 @@ class Optimize:
         If rcond is omitted, use self.rcond (None preserves the SVD default).
 
         knob_regularization_weight is a nonnegative λ, default zero. The
-        linear solve adds λ² sum((Δknob / vary.weight)²) to the squared
-        weighted residual, using unit scale for an unset weight. This penalizes
-        the increment from the current knobs on each call. Changing λ reuses
-        the SVD of an unchanged response.
+        linear solve adds λ² sum(((new_knob - reference) / vary.weight)²)
+        to the squared weighted residual. The default reference is the current
+        point, so each call penalizes the increment. Set knob_regularization_target to 0
+        for total strengths, or save get_knob_values() once and pass it on
+        every call to penalize accumulated changes. A scalar, a dict keyed by
+        knob name or an array in full vary order gives the reference in
+        physical units. It has no effect at λ=0. Changing λ or the reference
+        reuses the SVD of an unchanged response.
 
         Apply max_step in solver coordinates, then step_scale, then shorten the
         whole direction to respect physical knob limits. No backtracking or
@@ -968,7 +999,6 @@ class Optimize:
         candidate explicitly. With supplied action_results and tag_outcome=False,
         no actions or derivative probes run. Return self.
         """
-        _validate_knob_regularization_weight(knob_regularization_weight)
         if not np.isfinite(step_scale) or not 0 <= step_scale <= 1:
             raise ValueError('step_scale must be finite and in [0, 1]')
         baseline = self._err._get_x()
@@ -977,10 +1007,11 @@ class Optimize:
         if np.any(baseline[active] < limits[active, 0]) or np.any(
                 baseline[active] > limits[active, 1]):
             raise ValueError('Current knob values are outside their limits')
-        change = self._compute_lstsq_step(
+        change = self.compute_lstsq_step(
             action_results=action_results,
             rcond=rcond, sing_val_cutoff=sing_val_cutoff,
-            knob_regularization_weight=knob_regularization_weight)
+            knob_regularization_weight=knob_regularization_weight,
+            knob_regularization_target=knob_regularization_target)
         direction = self._err._knobs_to_x(change)
         max_step_scale = 1.0
         for vv, delta in zip(self.vary, direction):

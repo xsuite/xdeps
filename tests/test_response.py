@@ -121,6 +121,50 @@ def test_run_lstsq_regularizes_scaled_increment_and_reuses_svd():
         assert opt.response.svd is svd
 
 
+def test_lstsq_reference_penalizes_accumulated_change_in_scaled_coordinates():
+    matrix = np.array([[2., -1.], [1., 3.], [1., 0.]])
+    target = np.array([1., 2., 0.])
+    opt = make_optimizer(lambda x: matrix @ x, x0=(1., 2.), target=target)
+    scales = np.array([0.2, 4.])
+    for vary, scale in zip(opt.vary, scales):
+        vary.weight = scale
+    opt.set_response(matrix)
+    svd = opt.response.svd
+    reference = opt.get_knob_values()
+    start = np.array(list(reference.values()))
+    weight = 0.5
+    penalty = weight * np.diag(1 / scales)
+    expected = np.linalg.lstsq(np.vstack([matrix, penalty]),
+                               np.r_[target, penalty @ start], rcond=None)[0]
+    kwargs = dict(knob_regularization_target=reference, knob_regularization_weight=weight)
+    opt.run_lstsq(step_scale=0.25, **kwargs)
+    current = np.array(opt._extract_knob_values())
+    np.testing.assert_allclose(current, start + 0.25 * (expected - start))
+    step = opt.compute_lstsq_step(action_results=[matrix @ current], **kwargs)
+    np.testing.assert_allclose(current + step, expected)
+    np.testing.assert_array_equal(opt._extract_knob_values(), current)
+    opt.run_lstsq(**kwargs)
+    np.testing.assert_allclose(opt._extract_knob_values(), expected)
+    assert opt.response.svd is svd
+
+
+def test_lstsq_reference_with_masks_and_null_space():
+    matrix = np.array([[1., 1., 0.], [0., 1., 1.]])
+    opt = make_optimizer(lambda x: matrix @ x, x0=(2., -2., 7.), target=(3., 1.))
+    opt.set_response(matrix)
+    opt.targets[1].active = False
+    opt.vary[2].active = False
+    # Unit ridge gives equal final strengths, even with a large null component.
+    opt.run_lstsq(knob_regularization_target=0., knob_regularization_weight=1.)
+    np.testing.assert_allclose(opt._extract_knob_values(), [1., 1., 7.])
+    np.testing.assert_allclose(opt.compute_lstsq_step(knob_regularization_target=[2., -2., 9.]),
+                               [.5, .5, 0.])
+    for reference in ([0., 1.], [0., np.nan, 1.], {0: 1.}):
+        with pytest.raises(ValueError, match='knob_regularization_target'):
+            opt.run_lstsq(knob_regularization_target=reference, knob_regularization_weight=1.)
+    np.testing.assert_allclose(opt._extract_knob_values(), [1., 1., 7.])
+
+
 def test_finite_difference_log_response_restores_and_includes_inactive():
     opt = make_optimizer(
         lambda x: [np.exp(x[0]), x[0] + 2 * x[1]], x0=(0.3, 0.4), target=(1.0, 0.0)
