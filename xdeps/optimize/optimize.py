@@ -9,6 +9,7 @@ from scipy.optimize import direct, least_squares, minimize
 from ..general import _print
 from ..table import Table
 from .jacobian import JacobianSolver
+from .matrixutils import _validate_knob_regularization_weight
 from .response import ResponseMatrix
 
 log = logging.getLogger(__name__)
@@ -906,7 +907,7 @@ class Optimize:
                               metadata={'method': getattr(method, '__name__', method)})
 
     def _compute_lstsq_step(self, *, action_results=None, rcond=None,
-                           sing_val_cutoff=None):
+                           sing_val_cutoff=None, knob_regularization_weight=0.):
         """Compute the physical-knob increment used internally by run_lstsq.
 
         Target evaluation supplies weighted residuals. Apply active masks and
@@ -933,12 +934,14 @@ class Optimize:
             raise ValueError('At least one active vary and target are required')
         svd = self.solver._get_svd(jac, inputs, outputs)
         direction = np.zeros(len(self.vary))
-        direction[inputs] = -svd.lstsq(residuals[outputs], rcond=rcond,
-                                      sing_val_cutoff=sing_val_cutoff)
+        direction[inputs] = -svd.lstsq(
+            residuals[outputs], rcond=rcond, sing_val_cutoff=sing_val_cutoff,
+            knob_regularization_weight=knob_regularization_weight)
         return self._err._x_to_knobs(direction)
 
     def run_lstsq(self, action_results=None, *, rcond=None,
-                  sing_val_cutoff=None, step_scale=1.0, tag_outcome=True):
+                  sing_val_cutoff=None, step_scale=1.0, tag_outcome=True,
+                  knob_regularization_weight=0.):
         """Calculate and apply one linear correction, optionally tag its outcome.
 
         Supplied action_results is a dictionary keyed by action, or a list/tuple
@@ -948,6 +951,12 @@ class Optimize:
         the installed response or compute the usual Jacobian if none is set.
 
         If rcond is omitted, use self.rcond (None preserves the SVD default).
+
+        knob_regularization_weight is a nonnegative λ, default zero. The
+        linear solve adds λ² sum((Δknob / vary.weight)²) to the squared
+        weighted residual, using unit scale for an unset weight. This penalizes
+        the increment from the current knobs on each call. Changing λ reuses
+        the SVD of an unchanged response.
 
         Apply max_step in solver coordinates, then step_scale, then shorten the
         whole direction to respect physical knob limits. No backtracking or
@@ -959,6 +968,7 @@ class Optimize:
         candidate explicitly. With supplied action_results and tag_outcome=False,
         no actions or derivative probes run. Return self.
         """
+        _validate_knob_regularization_weight(knob_regularization_weight)
         if not np.isfinite(step_scale) or not 0 <= step_scale <= 1:
             raise ValueError('step_scale must be finite and in [0, 1]')
         baseline = self._err._get_x()
@@ -969,7 +979,8 @@ class Optimize:
             raise ValueError('Current knob values are outside their limits')
         change = self._compute_lstsq_step(
             action_results=action_results,
-            rcond=rcond, sing_val_cutoff=sing_val_cutoff)
+            rcond=rcond, sing_val_cutoff=sing_val_cutoff,
+            knob_regularization_weight=knob_regularization_weight)
         direction = self._err._knobs_to_x(change)
         max_step_scale = 1.0
         for vv, delta in zip(self.vary, direction):

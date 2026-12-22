@@ -1,6 +1,12 @@
-# Create a class SVD which is a wrapper around numpy.linalg.svd
+from numbers import Real
 
 import numpy as np
+
+
+def _validate_knob_regularization_weight(weight):
+    if not isinstance(weight, Real) or not np.isfinite(weight) or weight < 0:
+        raise ValueError('knob_regularization_weight must be finite and nonnegative')
+
 
 class SVD:
 
@@ -71,9 +77,10 @@ class SVD:
             self.rank = int(np.count_nonzero(self.s > rank_tol))
             self.sing_val_cutoff = len(self.s) if sing_val_cutoff is None else sing_val_cutoff
 
-    def lstsq(self, b, rcond = None, sing_val_cutoff = None):
+    def lstsq(self, b, rcond=None, sing_val_cutoff=None, *,
+              knob_regularization_weight=0.):
         """
-        Solve a least squares problem using the SVD.
+        Minimize ||A x - b||² + λ² ||x||² in the retained singular modes.
 
         Parameters
         ----------
@@ -86,7 +93,12 @@ class SVD:
         sing_val_cutoff : int, optional
             Number of singular values to use for least squares solution.
             The default is None.
+        knob_regularization_weight : float, optional
+            Nonnegative λ multiplying the solution before squaring its norm.
+            Zero gives ordinary least squares. Changing λ reuses the same
+            SVD and leaves both singular-value cutoffs in effect.
         """
+        _validate_knob_regularization_weight(knob_regularization_weight)
         if self.empty:
             return np.array([])
 
@@ -99,9 +111,14 @@ class SVD:
         Vh = self.Vh[:sing_val_cutoff, :]
         s = self.s[:sing_val_cutoff]
 
-        s_inv = np.zeros_like(s)
-        s_inv[s > 0] = 1 / s[s > 0]
-        if rcond is not None:
+        if knob_regularization_weight == 0:
+            s_inv = np.zeros_like(s)
+            s_inv[s > 0] = 1 / s[s > 0]
+        else:
+            # s / (s² + λ²), avoiding overflow or underflow when squaring.
+            norm = np.hypot(s, knob_regularization_weight)
+            s_inv = (s / norm) / norm
+        if rcond is not None and s.size:
             s_inv[s < rcond * s[0]] = 0
 
         projected = U.T @ b

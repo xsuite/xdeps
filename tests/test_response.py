@@ -106,6 +106,21 @@ def test_supplied_response_scaling_masks_and_svd_reuse():
     assert opt.solver._last_jac_svd is not cached
 
 
+def test_run_lstsq_regularizes_scaled_increment_and_reuses_svd():
+    opt = make_optimizer(lambda x: x, x0=(3., 4.), target=(4., 6.))
+    opt.vary[0].weight = 2.
+    opt.targets[1].weight = 3.
+    opt.set_response(np.eye(2))
+    svd = opt.response.svd
+    for weight in (0.03, 2., 0.):
+        before = np.array(opt._extract_knob_values())
+        delta = np.array([4., 6.]) - before
+        expected = before + delta / (1 + weight**2 / np.array([4., 9.]))
+        opt.run_lstsq(knob_regularization_weight=weight)
+        np.testing.assert_allclose(opt._extract_knob_values(), expected)
+        assert opt.response.svd is svd
+
+
 def test_finite_difference_log_response_restores_and_includes_inactive():
     opt = make_optimizer(
         lambda x: [np.exp(x[0]), x[0] + 2 * x[1]], x0=(0.3, 0.4), target=(1.0, 0.0)
