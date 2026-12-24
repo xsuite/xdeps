@@ -98,6 +98,54 @@ def test_run_actions_returns_outputs_without_target_evaluation():
     assert knobs == dict(a=0., b=0.)
 
 
+def test_replay_lstsq_uses_saved_knobs_and_cached_svd(monkeypatch):
+    opt, action, knobs = make_external()
+    opt.vary[0].weight = .5
+    opt.vary[0].limits = (-1., 1.)
+    opt._err.check_limits = True
+    saved = dict(b=-1., a=.5)
+    results = {action: [.5, -1.]}
+    kwargs = dict(action_results=results, knob_regularization_weight=1.,
+                  knob_regularization_target=dict(a=0., b=1.))
+    svd = opt.response.svd
+    knobs.update(a=10., b=20.)
+    for v in opt.vary:
+        monkeypatch.setattr(v, 'get_value', lambda: pytest.fail('Live knob read'))
+    # The regularized optimum is (.2, 1.5) in physical units.
+    for point in (saved, [.5, -1.]):
+        step = opt.compute_lstsq_step(knob_values=point, **kwargs)
+        np.testing.assert_allclose(step, [-.3, 2.5])
+        assert opt.response.svd is svd
+    with pytest.raises(ValueError, match='above upper limit'):
+        opt.compute_lstsq_step(knob_values=[2., -1.], **kwargs)
+    opt.vary[1].active = False
+    np.testing.assert_allclose(opt.compute_lstsq_step(knob_values=saved, **kwargs), [-.3, 0.])
+    assert knobs == dict(a=10., b=20.)
+
+
+def test_replay_lstsq_requires_complete_point_and_fixed_response(monkeypatch):
+    opt, action, knobs = make_external()
+    supplied = {action: [0., 0.]}
+    with pytest.raises(ValueError, match='requires action_results'):
+        opt.compute_lstsq_step(knob_values=[1., 2.])
+    for invalid in (1., [1.], [[1., 2.]], [np.nan, 0.], dict(a=1.)):
+        with pytest.raises(ValueError, match='knob_values'):
+            opt.compute_lstsq_step(action_results=supplied, knob_values=invalid)
+    with pytest.raises(ValueError, match='combined with x'):
+        opt._err(x=[0., 0.], action_results=supplied, knob_values=[1., 2.])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('Invalid fixed response')
+
+    monkeypatch.setattr(opt._err, 'get_jacobian', fail)
+    with pytest.raises(RuntimeError, match='Invalid fixed response'):
+        opt.compute_lstsq_step(action_results=supplied, knob_values=[1., 2.])
+    opt.set_response(None)
+    with pytest.raises(ValueError, match='require a fixed response'):
+        opt.compute_lstsq_step(action_results=supplied, knob_values=[1., 2.])
+    assert knobs == dict(a=0., b=0.)
+
+
 def test_missing_action_results_and_no_response_are_errors():
     opt, action, knobs = make_external()
     before = len(opt.log())

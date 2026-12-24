@@ -40,6 +40,15 @@ def _action_results(actions, supplied):
     return results
 
 
+def _knobs_in_vary_order(vary, values, name):
+    if isinstance(values, dict):
+        try:
+            values = [values[v.name] for v in vary]
+        except KeyError as exc:
+            raise ValueError(f'Missing {name} for {exc}') from exc
+    return np.asarray(values, dtype=float)
+
+
 class Vary:
     def __init__(
         self,
@@ -282,11 +291,17 @@ class MeritFunctionForMatch:
         )
 
     def __call__(self, x=None, check_limits=None, return_scalar=None, zero_if_met=None,
-                 *, action_results=None):
+                 *, action_results=None, knob_values=None):
 
+        if knob_values is not None:
+            if action_results is None or x is not None:
+                raise ValueError('knob_values requires action_results and cannot be combined with x')
+            knob_values = np.asarray(knob_values, dtype=float)
+            if knob_values.shape != (len(self.vary),) or not np.isfinite(knob_values).all():
+                raise ValueError('knob_values must be finite and in full vary order')
         if action_results is not None:
-            # Validate before changing knobs or diagnostic state. Supplied data
-            # describes the current point, never a hypothetical new x.
+            # A supplied x is a request to set knobs. Only the explicit
+            # read-only knob_values path can replay a different point.
             res_data = _action_results(self.actions, action_results)
             if x is not None and not np.array_equal(x, self._get_x()):
                 raise ValueError('action_results must describe the current knob values')
@@ -294,10 +309,8 @@ class MeritFunctionForMatch:
         if zero_if_met is None:
             zero_if_met = self.zero_if_met
 
-        if x is None:
-            knob_values = self._extract_knob_values()
-        else:
-            knob_values = self._x_to_knobs(x)
+        if knob_values is None:
+            knob_values = self._extract_knob_values() if x is None else self._x_to_knobs(x)
 
         if check_limits is None:
             check_limits = self.check_limits
@@ -908,12 +921,18 @@ class Optimize:
 
     def compute_lstsq_step(self, *, action_results=None, rcond=None,
                            sing_val_cutoff=None, knob_regularization_weight=0.,
-                           knob_regularization_target=None):
+                           knob_regularization_target=None, knob_values=None):
         """Return the proposed physical increments in vary order without applying them.
 
-        The options match run_lstsq. This returns the direction before step
+        This returns the direction before step
         scaling and limits. With a fixed response and supplied action_results
         the solve runs no actions or derivative probes.
+
+        To replay an earlier point, supply its action_results and knob_values
+        together with a fixed response. Pass physical knob values in full vary
+        order or as a dict keyed by knob name. These values replace the live
+        knobs for limit checks and regularization. The increment is relative
+        to that point. Omitting knob_values uses the current knobs.
 
         For a positive regularization weight, the SVD solves for the new
         offset from knob_regularization_target in scaled coordinates. The
@@ -922,47 +941,48 @@ class Optimize:
         _validate_knob_regularization_weight(knob_regularization_weight)
         if rcond is None:
             rcond = self.rcond
-        knobs = np.asarray(self._extract_knob_values(), dtype=float)
-        x = self._err._knobs_to_x(knobs)
-        offset = None
-        if knob_regularization_target is not None and knob_regularization_weight > 0:
-            reference = knob_regularization_target
-            if isinstance(reference, dict):
-                try:
-                    reference = [reference[vv.name] for vv in self.vary]
-                except KeyError as exc:
-                    raise ValueError(f'Missing knob_regularization_target for {exc}') from exc
-            reference = np.asarray(reference, dtype=float)
-            if reference.shape not in ((), knobs.shape) or not np.all(np.isfinite(reference)):
-                raise ValueError('knob_regularization_target must be finite and '
-                                 'scalar or in full vary order')
-            offset = self._err._knobs_to_x(knobs - reference)
         if action_results is not None and self.response is None:
             raise ValueError('Supplied action_results require a fixed response')
+        if knob_values is None:
+            knobs = np.asarray(self._extract_knob_values(), dtype=float)
+        else:
+            if action_results is None:
+                raise ValueError('knob_values requires action_results')
+            knobs = knob_values = _knobs_in_vary_order(self.vary, knob_values, 'knob_values')
+        reference = None
+        if knob_regularization_target is not None and knob_regularization_weight > 0:
+            reference = _knobs_in_vary_order(
+                self.vary, knob_regularization_target, 'knob_regularization_target')
+            if reference.shape not in ((), (len(self.vary),)) or not np.all(np.isfinite(reference)):
+                raise ValueError('knob_regularization_target must be finite and '
+                                 'scalar or in full vary order')
         residuals = self._err(return_scalar=False, zero_if_met=False,
-                             action_results=action_results)
+                             action_results=action_results, knob_values=knob_values)
         if not np.all(np.isfinite(residuals)) or np.any(np.abs(residuals) >= 1e90):
             raise ValueError('Residual evaluation failed or returned non-finite values')
+        x = self._err._knobs_to_x(knobs)
         try:
             jac = self._err.get_jacobian(x, f0=residuals)
         except Exception:
             # A failed numerical Jacobian must not leave a probe installed.
-            for vv, value in zip(self.vary, self._err._x_to_knobs(x)):
-                vv.container[vv.name] = value
+            if action_results is None:
+                for vv, value in zip(self.vary, self._err._x_to_knobs(x)):
+                    vv.container[vv.name] = value
             raise
         inputs, outputs = self._err.mask_input, self._err.mask_output
         if not np.any(inputs) or not np.any(outputs):
             raise ValueError('At least one active vary and target are required')
         svd = self.solver._get_svd(jac, inputs, outputs)
         rhs = -residuals[outputs]
-        if offset is not None:
+        if reference is not None:
             # Solve for the final offset, then convert it back to a step.
+            offset = self._err._knobs_to_x(knobs - reference)
             rhs += svd.matrix @ offset[inputs]
         direction = np.zeros(len(self.vary))
         direction[inputs] = svd.lstsq(
             rhs, rcond=rcond, sing_val_cutoff=sing_val_cutoff,
             knob_regularization_weight=knob_regularization_weight)
-        if offset is not None:
+        if reference is not None:
             direction[inputs] -= offset[inputs]
         return self._err._x_to_knobs(direction)
 
