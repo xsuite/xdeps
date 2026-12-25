@@ -1,5 +1,5 @@
 import numpy as np
-import xdeps as xd
+import pytest
 from xdeps.optimize.matrixutils import SVD
 
 def test_svd_initialization():
@@ -44,8 +44,39 @@ def test_svd_lstsq_cutoff():
     assert np.allclose(x, x_expected)
     assert np.allclose(x2, x_expected)
 
+@pytest.mark.parametrize('multiple_rhs', [False, True])
+def test_knob_regularization_matches_augmented_system(multiple_rhs, monkeypatch):
+    matrix = np.array([[1., 3., 2.], [2., -1., 1.]])
+    rhs = np.array([[2., 1.], [3., -1.]]) if multiple_rhs else np.array([2., 3.])
+    svd = SVD(matrix)
+    ordinary = svd.lstsq(rhs)
+    monkeypatch.setattr(np.linalg, 'svd', lambda *a, **k: pytest.fail('Unexpected SVD'))
+    for weight in (0.03, 2.):
+        augmented = np.vstack([matrix, weight * np.eye(3)])
+        padded = np.concatenate([rhs, np.zeros((3,) + rhs.shape[1:])])
+        expected = np.linalg.lstsq(augmented, padded, rcond=None)[0]
+        np.testing.assert_allclose(
+            svd.lstsq(rhs, knob_regularization_weight=weight), expected)
+    np.testing.assert_array_equal(svd.lstsq(rhs, knob_regularization_weight=0.), ordinary)
+
+
+def test_knob_regularization_with_cutoffs():
+    svd = SVD(np.diag([2., 1., 0.]))
+    for kwargs, expected in [({}, [0.25, 0.2, 0.]),
+                             ({'rcond': 0.6}, [0.25, 0., 0.]),
+                             ({'sing_val_cutoff': 1}, [0.25, 0., 0.]),
+                             ({'sing_val_cutoff': 0}, [0., 0., 0.])]:
+        result = svd.lstsq(np.ones(3), knob_regularization_weight=2., **kwargs)
+        np.testing.assert_allclose(result, expected)
+
+
+@pytest.mark.parametrize('weight', [-1., np.nan, np.inf, [1., 2.]])
+def test_invalid_knob_regularization_weight(weight):
+    with pytest.raises(ValueError, match='knob_regularization_weight'):
+        SVD(np.eye(2)).lstsq(np.ones(2), knob_regularization_weight=weight)
+
+
 def test_import_factors_matches_solve_without_decomposition(monkeypatch):
-    import pytest
     matrix = np.array([[1., 3., 2.], [2., -1., 1.]])
     original = SVD(matrix)
     monkeypatch.setattr(np.linalg, 'svd', lambda *a, **k: pytest.fail('Unexpected decomposition'))
@@ -56,7 +87,6 @@ def test_import_factors_matches_solve_without_decomposition(monkeypatch):
 
 
 def test_import_rejects_malformed_factors():
-    import pytest
     matrix = np.eye(2)
     with pytest.raises(ValueError, match='shape'):
         SVD.from_factors(matrix, np.eye(3), [1., 1.], np.eye(2))
