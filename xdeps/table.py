@@ -1035,11 +1035,6 @@ class Table:
         return len(self._data[k])
 
     def __setitem__(self, key, val):
-        if key == self._index or key == "_sep_count":
-            object.__setattr__(self, "_index_cache", None)
-            object.__setattr__(self, "_count_cache", None)
-            object.__setattr__(self, "_name_cache", None)
-
         if isinstance(key, str):
             if key in self.__dict__:
                 object.__setattr__(self, key, val)
@@ -1072,6 +1067,13 @@ class Table:
             col[idx]=val
         else:
             raise ValueError(f"Invalid key {key}")
+
+        # Resolving a named row or slice can itself populate the cache.
+        column = key[0] if isinstance(key, tuple) else key
+        if column == self._index or key == "_sep_count":
+            object.__setattr__(self, "_index_cache", None)
+            object.__setattr__(self, "_count_cache", None)
+            object.__setattr__(self, "_names_cache", None)
 
     __setattr__ = __setitem__
 
