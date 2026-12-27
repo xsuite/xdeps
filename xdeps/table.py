@@ -1,6 +1,7 @@
 import os
 import pathlib
 import re
+from collections.abc import Hashable
 from typing import Collection
 from dataclasses import make_dataclass
 
@@ -1036,6 +1037,24 @@ class Table:
 
     def __setitem__(self, key, val):
         if isinstance(key, str):
+            invalidate = key == self._index or key == "_sep_count"
+        elif isinstance(key, tuple) and len(key) == 2:
+            invalidate = isinstance(key[0], Hashable) and key[0] == self._index
+        else:
+            invalidate = False
+
+        try:
+            self._setitem(key, val)
+        finally:
+            # Selecting rows or converting values can populate the cache.
+            # NumPy can also write part of a column before raising.
+            if invalidate:
+                object.__setattr__(self, "_index_cache", None)
+                object.__setattr__(self, "_count_cache", None)
+                object.__setattr__(self, "_names_cache", None)
+
+    def _setitem(self, key, val):
+        if isinstance(key, str):
             if key in self.__dict__:
                 object.__setattr__(self, key, val)
             elif key in self._col_names:
@@ -1067,13 +1086,6 @@ class Table:
             col[idx]=val
         else:
             raise ValueError(f"Invalid key {key}")
-
-        # Resolving a named row or slice can itself populate the cache.
-        column = key[0] if isinstance(key, tuple) else key
-        if column == self._index or key == "_sep_count":
-            object.__setattr__(self, "_index_cache", None)
-            object.__setattr__(self, "_count_cache", None)
-            object.__setattr__(self, "_names_cache", None)
 
     __setattr__ = __setitem__
 
