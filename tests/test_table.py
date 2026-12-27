@@ -127,6 +127,64 @@ def test_table_setitem_col():
     assert np.all(t['name'] == [x * 2 for x in data['name']])
 
 
+@pytest.mark.parametrize("selector", [1, "ip2::0", ("ip2", 0)])
+def test_rename_repeated_index_entry(selector):
+    table, _ = get_a_table()
+    assert table.rows.is_repeated("ip2")
+
+    table["name", selector] = "ip4"
+
+    assert table["s", "ip2"] == 2.1
+    assert table["s", "ip4"] == 2.0
+    assert not table.rows.is_repeated("ip2")
+    with pytest.raises(KeyError):
+        table["s", "ip2::1"]
+
+
+def test_rename_index_slice():
+    table, _ = get_a_table()
+    table["name", "ip1":"ip2"] = ["ip4", "ip4"]
+
+    assert table.rows.is_repeated("ip4")
+    assert table.rows.get_index_fast("ip4", 1) == 1
+    with pytest.raises(KeyError):
+        table["s", "ip1"]
+
+
+@pytest.mark.parametrize(
+    "key", ["name", ("name", slice("ip2::0", "ip2::1"))], ids=["column", "named_slice"]
+)
+def test_partial_index_assignment(key):
+    table = Table(
+        {"name": np.array(["ip2", "ip2"]), "s": np.array([2.0, 2.1])},
+        cast_strings=False,
+    )
+    assert table.rows.is_repeated("ip2")
+
+    # NumPy writes the first name before decoding the second one.
+    with pytest.raises(UnicodeDecodeError):
+        table[key] = np.array(["ip4", b"\xff"], dtype=object)
+
+    np.testing.assert_array_equal(table["name"], ["ip4", "ip2"])
+    assert table["s", "ip2"] == 2.1
+    assert table["s", "ip4"] == 2.0
+    assert not table.rows.is_repeated("ip2")
+
+
+def test_index_lookup_during_value_conversion():
+    table = Table({"name": np.array(["ip2", "ip2"]), "s": np.array([2.0, 2.1])})
+
+    class Labels:
+        def __array__(self, dtype=None, copy=None):
+            assert table.rows.is_repeated("ip2")
+            return np.array(["ip4", "ip2"], dtype=dtype)
+
+    table["name"] = Labels()
+    assert table["s", "ip2"] == 2.1
+    assert table["s", "ip4"] == 2.0
+    assert not table.rows.is_repeated("ip2")
+
+
 def test_table_setitem_col_row():
     t, data = get_a_table()
     t["betx", 1] = 10
