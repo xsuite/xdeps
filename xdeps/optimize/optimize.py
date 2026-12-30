@@ -2959,6 +2959,13 @@ class Optimize:
 
     @_err.setter
     def _err(self, value):
+        # Older Xtrack wrappers copy selected attributes without calling
+        # MeritFunctionForMatch.__init__. Keep the layout from the initial
+        # reading when wrapping the same targets, without rerunning actions.
+        if (isinstance(value, MeritFunctionForMatch)
+                and not hasattr(value, "_target_rows")
+                and value.targets is self._err.targets):
+            value._target_rows = self._err._target_rows
         self.solver.func = value
 
     @property

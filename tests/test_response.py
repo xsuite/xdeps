@@ -15,6 +15,25 @@ def make_optimizer(function, x0=(0.0, 0.0), target=(1.0, 2.0)):
     )
 
 
+def test_scalar_response_with_legacy_merit_wrapper():
+    class LegacyWrapper(xd.MeritFunctionForMatch):
+        def __init__(self, merit):
+            # Xtrack 0.122.0 copies a fixed set of attributes into its wrapper.
+            for name in ('vary', 'targets', 'actions', 'return_scalar',
+                         'call_counter', 'verbose', 'tw_kwargs', 'steps_for_jacobian',
+                         'found_point_within_tol', 'zero_if_met', 'show_call_counter',
+                         'check_limits', '_print'):
+                setattr(self, name, getattr(merit, name))
+
+    opt = make_optimizer(lambda x: x)
+    opt._err = LegacyWrapper(opt._err)
+    response = opt.build_response()
+    np.testing.assert_allclose(response.matrix, np.eye(2))
+    opt.set_response(response)
+    opt.step()
+    np.testing.assert_allclose(opt._extract_knob_values(), [1., 2.])
+
+
 @pytest.mark.parametrize('method', ['run_lstsq', 'step', 'solve'])
 @pytest.mark.parametrize('fixed_response', [False, True])
 def test_optimizer_rcond_default_and_override(method, fixed_response):
