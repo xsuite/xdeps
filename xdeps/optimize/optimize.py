@@ -1,6 +1,7 @@
 import copy
 import logging
 import re
+import reprlib
 from warnings import warn
 
 import numpy as np
@@ -9,7 +10,10 @@ from scipy.optimize import direct, least_squares, minimize
 from ..general import _print
 from ..table import Table
 from .jacobian import JacobianSolver
+from .matrixutils import _validate_knob_regularization_weight
 from .response import ResponseMatrix
+from ._target_rows import (component_labels, flatten, row_count, row_mask,
+                           row_sizes, row_weights, target_rows)
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +41,15 @@ def _action_results(actions, supplied):
         if isinstance(results[aa], str) and results[aa] == 'failed':
             break
     return results
+
+
+def _knobs_in_vary_order(vary, values, name):
+    if isinstance(values, dict):
+        try:
+            values = [values[v.name] for v in vary]
+        except KeyError as exc:
+            raise ValueError(f'Missing {name} for {exc}') from exc
+    return np.asarray(values, dtype=float)
 
 
 class Vary:
@@ -116,6 +129,16 @@ class VaryList:
 
 
 class Target:
+    """A scalar or vector read from an action result by key or callable.
+
+    The first reading fixes the shape. For a nonempty real 1D reading, value,
+    weight and tol can each be a scalar or a vector of the same length.
+    Each component contributes one weighted residual. Activation is per target
+    and the tolerance is met when all components pass. Optional labels name
+    the components in expanded status and portable responses, in reading order.
+    Use a stable tag for callable targets in portable responses.
+    """
+
     def __init__(
         self,
         tar,
@@ -126,6 +149,7 @@ class Target:
         action=None,
         tag="",
         optimize_log=False,
+        labels=None,
     ):
 
         if scale is not None and weight is not None:
@@ -142,25 +166,28 @@ class Target:
         self.active = True
         self.tag = tag
         self.optimize_log = optimize_log
+        self.labels = None if labels is None else tuple(map(str, labels))
 
     def __repr__(self):
+        def describe(value, spec):
+            if isinstance(value, (list, tuple, np.ndarray)) and np.ndim(value) == 1:
+                if len(value) > 6:
+                    return f"<{len(value)} values>"
+            try:
+                return format(value, spec)
+            except (ValueError, TypeError):
+                return str(value)
+
         out = "Target("
         if callable(self.tar):
             tar_repr = "callable"
+        elif self.labels is not None:
+            tar_repr = reprlib.repr(self.tar)
         else:
             tar_repr = repr(self.tar)
-        try:
-            val_str = f"{self.value:.6g}"
-        except (ValueError, TypeError):
-            val_str = self.value
-        try:
-            tol_str = f"{self.tol:.4g}"
-        except (ValueError, TypeError):
-            tol_str = self.tol
-        try:
-            weight_str = f"{self.weight:.4g}"
-        except (ValueError, TypeError):
-            weight_str = self.weight
+        val_str = describe(self.value, ".6g")
+        tol_str = describe(self.tol, ".4g")
+        weight_str = describe(self.weight, ".4g")
         out += f"{tar_repr}, val={val_str}, tol={tol_str}, weight={weight_str}"
         if self.optimize_log:
             out += ", optimize_log=True"
@@ -232,6 +259,7 @@ class MeritFunctionForMatch:
         self.call_counter = call_counter
         self.verbose = verbose
         self.tw_kwargs = tw_kwargs
+        self._target_rows = None
         self.steps_for_jacobian = steps_for_jacobian
         self.found_point_within_tol = False
         self.zero_if_met = False
@@ -281,11 +309,17 @@ class MeritFunctionForMatch:
         )
 
     def __call__(self, x=None, check_limits=None, return_scalar=None, zero_if_met=None,
-                 *, action_results=None):
+                 *, action_results=None, knob_values=None):
 
+        if knob_values is not None:
+            if action_results is None or x is not None:
+                raise ValueError('knob_values requires action_results and cannot be combined with x')
+            knob_values = np.asarray(knob_values, dtype=float)
+            if knob_values.shape != (len(self.vary),) or not np.isfinite(knob_values).all():
+                raise ValueError('knob_values must be finite and in full vary order')
         if action_results is not None:
-            # Validate before changing knobs or diagnostic state. Supplied data
-            # describes the current point, never a hypothetical new x.
+            # A supplied x is a request to set knobs. Only the explicit
+            # read-only knob_values path can replay a different point.
             res_data = _action_results(self.actions, action_results)
             if x is not None and not np.array_equal(x, self._get_x()):
                 raise ValueError('action_results must describe the current knob values')
@@ -293,10 +327,8 @@ class MeritFunctionForMatch:
         if zero_if_met is None:
             zero_if_met = self.zero_if_met
 
-        if x is None:
-            knob_values = self._extract_knob_values()
-        else:
-            knob_values = self._x_to_knobs(x)
+        if knob_values is None:
+            knob_values = self._extract_knob_values() if x is None else self._x_to_knobs(x)
 
         if check_limits is None:
             check_limits = self.check_limits
@@ -325,80 +357,53 @@ class MeritFunctionForMatch:
             raise ValueError('Residual evaluation failed: supplied action returned failed')
 
         if failed:
-            err_values = np.full(len(self.targets), 1e100)
+            if self._target_rows is None:
+                raise ValueError("Cannot infer target shapes from a failed action")
+            self.last_point_within_tol = False
+            err_values = np.full(row_count(self._target_rows), 1e100)
         else:
-            res_values = []
-            target_values = []
-            for tt in self.targets:
-                res_values.append(tt.eval(res_data))
-                if hasattr(tt.value, "_value"):
-                    target_values.append(tt.value._value)
-                else:
-                    target_values.append(tt.value)
-
-            self._last_data = res_data  # for debugging
-
-            res_values = np.array(res_values)
-            target_values = np.array(target_values)
-
-            transformed_res_values = res_values * 0
-            for ii, tt in enumerate(self.targets):
+            values = [tt.eval(res_data) for tt in self.targets]
+            if self._target_rows is None:
+                self._target_rows = target_rows(self.targets, values)
+            rows = self._target_rows
+            res_values = flatten(values, rows, "reading")
+            target_values = self._target_values()
+            transformed = res_values.copy()
+            for tt, row in zip(self.targets, rows):
                 if hasattr(tt, "transform"):
-                    transformed_res_values[ii] = tt.transform(res_values[ii])
-                else:
-                    transformed_res_values[ii] = res_values[ii]
-
-            err_values = transformed_res_values - target_values
-
-            # if self.verbose:
-            #     _print(f'   f(x) = {res_values}')
-
-            tols = 0 * err_values
-            for ii, tt in enumerate(self.targets):
-                tols[ii] = tt.tol
-
-            # if self.verbose:
-            #     _print(f'   err/tols = {err_values/tols}')
-
-            targets_within_tol = np.abs(err_values) < tols
-            self.last_targets_within_tol = targets_within_tol
+                    transformed[row] = tt.transform(res_values[row])
+            err_values = transformed - target_values
+            tols = flatten([tt.tol for tt in self.targets], rows, "tol", broadcast=True)
+            within_tol = np.abs(err_values) < tols
+            self._last_data = res_data
+            self.last_components_within_tol = within_tol
+            if len(rows) == len(within_tol):
+                self.last_targets_within_tol = within_tol
+            else:
+                starts = [r.start if isinstance(r, slice) else r for r in rows]
+                self.last_targets_within_tol = np.logical_and.reduceat(within_tol, starts)
             self.last_res_values = res_values
             self.last_residue_values = err_values.copy()
 
-            # Build once per evaluation, not once per target in the log loop.
             mask_output = self.mask_output
             err_values[~mask_output] = 0
-
-
-            if np.all(targets_within_tol | (~mask_output)):
+            self.last_point_within_tol = bool(np.all(within_tol | ~mask_output))
+            if self.last_point_within_tol:
                 if zero_if_met:
-                    err_values *= 0
-                self.last_point_within_tol = True
+                    err_values.fill(0.)
                 self.found_point_within_tol = True
                 if self.verbose:
                     self._print("Found point within tolerance!")
-            else:
-                self.last_point_within_tol = False
 
-            # handle optimize logarithm
-            err_values = err_values.copy()
-            for ii, tt in enumerate(self.targets):
-                if mask_output[ii] and tt.optimize_log:
-                    assert (
-                        res_values[ii] > 0
-                    ), "Cannot use optimize_log with negative values"
-                    assert tt.value > 0, "Cannot use optimize_log with negative targets"
-                    if hasattr(tt, "transform"):
-                        assert (
-                            tt.transform(res_values[ii]) == res_values[ii]
-                        ), "Cannot use optimize_log with transformed values"
-                    vvv = np.log10(res_values[ii])
-                    vvv_tar = np.log10(tt.value)
-                    err_values[ii] = vvv - vvv_tar
+            for tt, row in zip(self.targets, rows):
+                if tt.active and tt.optimize_log:
+                    assert np.all(res_values[row] > 0), "Cannot use optimize_log with negative values"
+                    assert np.all(target_values[row] > 0), "Cannot use optimize_log with negative targets"
+                    assert np.array_equal(transformed[row], res_values[row]), (
+                        "Cannot use optimize_log with transformed values")
+                    err_values[row] = np.log10(res_values[row]) - np.log10(target_values[row])
 
-            for ii, tt in enumerate(self.targets):
-                if tt.weight is not None:
-                    err_values[ii] *= tt.weight
+            err_values *= row_weights(self.targets, rows)
 
         if return_scalar is None:
             return_scalar = self.return_scalar
@@ -423,6 +428,10 @@ class MeritFunctionForMatch:
 
         return out
 
+    def _target_values(self):
+        return flatten([getattr(tt.value, "_value", tt.value) for tt in self.targets],
+                       self._target_rows, "value", broadcast=True)
+
     def get_jacobian(self, x, f0=None):
         if getattr(self, 'response', None) is not None:
             return self.response._scaled(self)
@@ -438,12 +447,19 @@ class MeritFunctionForMatch:
         else:
             jac = np.zeros((len(f0), len(x)))
         mask_input = self.mask_input
-        for ii in range(len(x)):
-            if not mask_input[ii]:
-                continue
-            x[ii] += steps[ii]
-            jac[:, ii] = (self(x, check_limits=False) - f0) / steps[ii]
-            x[ii] -= steps[ii]
+        try:
+            for ii in range(len(x)):
+                if not mask_input[ii]:
+                    continue
+                probe = x.copy()
+                probe[ii] += steps[ii]
+                jac[:, ii] = (self(probe, check_limits=False) - f0) / steps[ii]
+        except Exception:
+            # Restore the knobs without another acquisition after a failed probe.
+            for vv, value in zip(self.vary, self._x_to_knobs(x)):
+                if vv.active:
+                    vv.container[vv.name] = value
+            raise
 
         self._last_jac = jac
         self._set_x(x)
@@ -471,13 +487,7 @@ class MeritFunctionForMatch:
 
     @property
     def mask_output(self):
-        mask = []
-        for tt in self.targets:
-            if hasattr(tt, "active"):
-                mask.append(tt.active)
-            else:
-                mask.append(True)
-        return np.array(mask)
+        return row_mask(self.targets, self._target_rows)
 
 
 class MeritFuctionView:
@@ -727,8 +737,6 @@ class Optimize:
         for tt in targets:
             if tt.weight is None:
                 tt.weight = 1.0
-            if tt.weight <= 0:
-                raise ValueError("`weight` must be positive.")
 
             if tt.action not in actions:
                 actions.append(tt.action)
@@ -745,8 +753,8 @@ class Optimize:
                 ), f"Action {aa} failed to compute initial data."
 
         for tt in targets:
-            if tt.value == "preserve":
-                tt.value = tt.eval(data0)
+            if isinstance(tt.value, str) and tt.value == "preserve":
+                tt.value = copy.copy(tt.eval(data0))
 
         if solver is None:
             solver = "jacobian"
@@ -834,12 +842,16 @@ class Optimize:
     def set_response(self, response):
         """Install a fixed residual/knob derivative, or None to reset.
 
-        Accepts a ResponseMatrix built for this optimizer or an array in full
-        target/vary order. Derivatives include target transformations, but not
-        target weights or knob scaling. Existing step/solve SVD controls apply.
+        Accepts a ResponseMatrix built for this optimizer, an array in full
+        target/vary order, or a dictionary exported by ResponseMatrix.to_dict().
+        Dictionary import binds the response and reuses included SVD factors.
+        Derivatives include target transformations, but not target weights or
+        knob scaling. Existing step/solve SVD controls apply.
         """
         if response is not None:
-            if not isinstance(response, ResponseMatrix):
+            if isinstance(response, dict):
+                response = ResponseMatrix.from_dict(response, self)
+            elif not isinstance(response, ResponseMatrix):
                 response = ResponseMatrix(response, self)
             response._validate(self._err)
         if getattr(self._err, 'use_tpsa', False) and response is not None:
@@ -872,9 +884,8 @@ class Optimize:
                     raise TypeError(f'Unexpected options: {tuple(kwargs)}')
                 for obj in varies + targets:
                     obj.active = True
-                weights = np.array([tt.weight if tt.weight is not None else 1.
-                                    for tt in targets])
-                matrix = np.empty((len(targets), len(varies)))
+                weights = row_weights(targets, self._err._target_rows)
+                matrix = np.empty((len(weights), len(varies)))
                 for j, vv in enumerate(varies):
                     step = vv.step if vv.step is not None else STEP_DEFAULT
                     if not np.isfinite(step) or step <= 0:
@@ -901,40 +912,76 @@ class Optimize:
         return ResponseMatrix(matrix, self,
                               metadata={'method': getattr(method, '__name__', method)})
 
-    def _compute_lstsq_step(self, *, action_results=None, rcond=None,
-                           sing_val_cutoff=None):
-        """Compute the physical-knob increment used internally by run_lstsq.
+    def compute_lstsq_step(self, *, action_results=None, rcond=None,
+                           sing_val_cutoff=None, knob_regularization_weight=0.,
+                           knob_regularization_target=None, knob_values=None):
+        """Return the proposed physical increments in vary order without applying them.
 
-        Target evaluation supplies weighted residuals. Apply active masks and
-        SVD cutoffs here; run_lstsq handles step scaling, limits and application.
+        This returns the direction before step
+        scaling and limits. With a fixed response and supplied action_results
+        the solve runs no actions or derivative probes.
+
+        To replay an earlier point, supply its action_results and knob_values
+        together with a fixed response. Pass physical knob values in full vary
+        order or as a dict keyed by knob name. These values replace the live
+        knobs for limit checks and regularization. The increment is relative
+        to that point. Omitting knob_values uses the current knobs.
+
+        For a positive regularization weight, the SVD solves for the new
+        offset from knob_regularization_target in scaled coordinates. The
+        cutoffs apply to this offset. Inactive knobs have zero increment.
         """
+        _validate_knob_regularization_weight(knob_regularization_weight)
         if rcond is None:
             rcond = self.rcond
-        x = self._err._get_x()
         if action_results is not None and self.response is None:
             raise ValueError('Supplied action_results require a fixed response')
+        if knob_values is None:
+            knobs = np.asarray(self._extract_knob_values(), dtype=float)
+        else:
+            if action_results is None:
+                raise ValueError('knob_values requires action_results')
+            knobs = knob_values = _knobs_in_vary_order(self.vary, knob_values, 'knob_values')
+        reference = None
+        if knob_regularization_target is not None and knob_regularization_weight > 0:
+            reference = _knobs_in_vary_order(
+                self.vary, knob_regularization_target, 'knob_regularization_target')
+            if reference.shape not in ((), (len(self.vary),)) or not np.all(np.isfinite(reference)):
+                raise ValueError('knob_regularization_target must be finite and '
+                                 'scalar or in full vary order')
         residuals = self._err(return_scalar=False, zero_if_met=False,
-                             action_results=action_results)
+                             action_results=action_results, knob_values=knob_values)
         if not np.all(np.isfinite(residuals)) or np.any(np.abs(residuals) >= 1e90):
             raise ValueError('Residual evaluation failed or returned non-finite values')
+        x = self._err._knobs_to_x(knobs)
         try:
             jac = self._err.get_jacobian(x, f0=residuals)
         except Exception:
             # A failed numerical Jacobian must not leave a probe installed.
-            for vv, value in zip(self.vary, self._err._x_to_knobs(x)):
-                vv.container[vv.name] = value
+            if action_results is None:
+                for vv, value in zip(self.vary, self._err._x_to_knobs(x)):
+                    vv.container[vv.name] = value
             raise
         inputs, outputs = self._err.mask_input, self._err.mask_output
         if not np.any(inputs) or not np.any(outputs):
             raise ValueError('At least one active vary and target are required')
         svd = self.solver._get_svd(jac, inputs, outputs)
+        rhs = -residuals[outputs]
+        if reference is not None:
+            # Solve for the final offset, then convert it back to a step.
+            offset = self._err._knobs_to_x(knobs - reference)
+            rhs += svd.matrix @ offset[inputs]
         direction = np.zeros(len(self.vary))
-        direction[inputs] = -svd.lstsq(residuals[outputs], rcond=rcond,
-                                      sing_val_cutoff=sing_val_cutoff)
+        direction[inputs] = svd.lstsq(
+            rhs, rcond=rcond, sing_val_cutoff=sing_val_cutoff,
+            knob_regularization_weight=knob_regularization_weight)
+        if reference is not None:
+            direction[inputs] -= offset[inputs]
         return self._err._x_to_knobs(direction)
 
     def run_lstsq(self, action_results=None, *, rcond=None,
-                  sing_val_cutoff=None, step_scale=1.0, tag_outcome=True):
+                  sing_val_cutoff=None, step_scale=1.0, tag_outcome=True,
+                  knob_regularization_weight=0., knob_regularization_target=None):
         """Calculate and apply one linear correction, optionally tag its outcome.
 
         Supplied action_results is a dictionary keyed by action, or a list/tuple
@@ -944,6 +991,16 @@ class Optimize:
         the installed response or compute the usual Jacobian if none is set.
 
         If rcond is omitted, use self.rcond (None preserves the SVD default).
+
+        knob_regularization_weight is a nonnegative λ, default zero. The
+        linear solve adds λ² sum(((new_knob - reference) / vary.weight)²)
+        to the squared weighted residual. The default reference is the current
+        point, so each call penalizes the increment. Set knob_regularization_target to 0
+        for total strengths, or save get_knob_values() once and pass it on
+        every call to penalize accumulated changes. A scalar, a dict keyed by
+        knob name or an array in full vary order gives the reference in
+        physical units. It has no effect at λ=0. Changing λ or the reference
+        reuses the SVD of an unchanged response.
 
         Apply max_step in solver coordinates, then step_scale, then shorten the
         whole direction to respect physical knob limits. No backtracking or
@@ -963,9 +1020,11 @@ class Optimize:
         if np.any(baseline[active] < limits[active, 0]) or np.any(
                 baseline[active] > limits[active, 1]):
             raise ValueError('Current knob values are outside their limits')
-        change = self._compute_lstsq_step(
+        change = self.compute_lstsq_step(
             action_results=action_results,
-            rcond=rcond, sing_val_cutoff=sing_val_cutoff)
+            rcond=rcond, sing_val_cutoff=sing_val_cutoff,
+            knob_regularization_weight=knob_regularization_weight,
+            knob_regularization_target=knob_regularization_target)
         direction = self._err._knobs_to_x(change)
         max_step_scale = 1.0
         for vv, delta in zip(self.vary, direction):
@@ -1007,7 +1066,9 @@ class Optimize:
         The callable is evaluated as ``function(x)`` and must return a sequence
         with the same length as ``tar``. The input vector ``x`` is optimized so
         that each returned value reaches the corresponding target value within
-        the corresponding tolerance.
+        the corresponding tolerance. An entry of the returned sequence may
+        itself be a 1D vector, e.g. ``function(x) -> [orbit(x), tune(x)]``.
+        For this case ``tar=[0., 0.31]`` targets zero for the entire orbit.
 
         Parameters
         ----------
@@ -1724,7 +1785,7 @@ class Optimize:
             )
             self._log["vary_active"].append(_bool_array_to_string(self._err.mask_input))
             self._log["target_active"].append(
-                _bool_array_to_string(self._err.mask_output)
+                _bool_array_to_string([tt.active for tt in self.targets])
             )
             self._log["tol_met"].append(
                 _bool_array_to_string(self._err.last_targets_within_tol)
@@ -1910,13 +1971,13 @@ class Optimize:
 
         steps = np.linspace(0, 1, n_steps + 1)[1:]
         init_res_values = self._err.last_res_values
-        target_values = np.array([tt.value for tt in self.targets])
+        target_values = self._err._target_values()
 
         for i in range(n_steps):
             sub_targets = (1 - steps[i]) * init_res_values + steps[i] * target_values
 
-            for oldtar, newval in zip(self.targets, sub_targets):
-                oldtar.value = newval
+            for oldtar, row in zip(self.targets, self._err._target_rows):
+                oldtar.value = sub_targets[row]
 
             try:
                 self.solve()
@@ -2051,12 +2112,16 @@ class Optimize:
 
 
     def target_status(self, ret=False, max_col_width=40, maxwidth=1000,
-                      *, action_results=None):
+                      *, action_results=None, expand=False):
         """
         Display or return the status of the targets.
 
         The returned table includes target values, current values, residuals,
         tolerance flags, tags, active state, and target descriptions.
+        By default each vector shows the component with the largest absolute
+        residual among failures (or among all components if all pass).
+        Its tol_met flag covers the entire target. With expand=True each
+        component has its own row and target_id refers to the declaration.
         Its scalar ``penalty`` is the norm of the weighted optimization
         residuals, including target transformations and logarithmic objectives;
         inactive targets do not contribute. It describes all configured targets
@@ -2111,22 +2176,49 @@ class Optimize:
         ttt = self._targets_table()
         residuals = self._err(None, check_limits=False, return_scalar=False,
                               action_results=action_results)
+        rows = self._err._target_rows
+        columns = ["id", "state", "tag"]
+        selected = slice(None)
+        if any(isinstance(r, slice) for r in rows):
+            flags = self._err.last_components_within_tol
+            if expand:
+                sizes = row_sizes(rows)
+                # Share the description string across all components of a target.
+                data = {k: np.repeat(ttt[k].astype(object), sizes)
+                        for k in ("state", "tag", "description")}
+                data["target_id"] = np.repeat(ttt.id, sizes)
+                data["id"] = np.arange(len(flags))
+                data["component"] = np.concatenate([
+                    np.asarray(component_labels(tt, r), dtype=str)
+                    for tt, r in zip(self.targets, rows)])
+                ttt = Table(data, index="id")
+                columns.insert(1, "target_id")
+                ttt["tol_met"] = flags
+            else:
+                selected, components = [], []
+                for tt, row in zip(self.targets, rows):
+                    if isinstance(row, slice):
+                        errors = np.abs(self._err.last_residue_values[row])
+                        if not flags[row].all():
+                            errors[flags[row]] = -1.
+                        i = int(np.argmax(errors))
+                        selected.append(row.start + i)
+                        components.append(str(component_labels(tt, row)[i]))
+                    else:
+                        selected.append(row)
+                        components.append("")
+                ttt["component"] = np.array(components)
+                ttt["tol_met"] = self._err.last_targets_within_tol
+            columns.append("component")
+            ttt["target_val"] = self._err._target_values()[selected]
+        else:
+            ttt["tol_met"] = self._err.last_targets_within_tol
+            ttt["target_val"] = np.array([tt.value for tt in self.targets])
         ttt["penalty"] = float(np.linalg.norm(residuals))
-        ttt["tol_met"] = self._err.last_targets_within_tol
-        ttt["residue"] = self._err.last_residue_values
-        ttt["current_val"] = np.array(self._err.last_res_values)
-        ttt["target_val"] = np.array([tt.value for tt in self.targets])
-
-        ttt._col_names = [
-            "id",
-            "state",
-            "tag",
-            "tol_met",
-            "residue",
-            "current_val",
-            "target_val",
-            "description",
-        ]
+        ttt["residue"] = self._err.last_residue_values[selected]
+        ttt["current_val"] = self._err.last_res_values[selected]
+        ttt._col_names = columns + [
+            "tol_met", "residue", "current_val", "target_val", "description"]
 
         if ret:
             return ttt
@@ -2137,7 +2229,7 @@ class Optimize:
                 _printer=self._print)
 
     def target_mismatch(self, ret=False, max_col_width=40, maxwidth=1000,
-                        *, action_results=None):
+                        *, action_results=None, expand=False):
         """
         Display or return only targets that are not within tolerance.
 
@@ -2177,7 +2269,7 @@ class Optimize:
             # 1  ON          False             2             2          0 1, val=0, tol=1e-12, weight=1
         """
 
-        out = self.target_status(ret=True, action_results=action_results)
+        out = self.target_status(ret=True, action_results=action_results, expand=expand)
         out = out.rows[out.tol_met == False]
         if ret:
             return out
@@ -2294,6 +2386,9 @@ class Optimize:
 
         The log contains the penalty, step length, active masks, limit hits,
         target values, variable values, and any tags attached to logged points.
+        The columns ``target_active`` and ``tol_met`` have one flag per declared
+        target. ``targets`` holds all readings in response row order. Each
+        ``target_i`` holds the scalar or vector reading for declaration i.
 
         Returns
         -------
@@ -2341,8 +2436,8 @@ class Optimize:
             out_dct[f"vary_{ii}"] = knob_array[:, ii]
 
         target_array = np.array(self._log["targets"])
-        for ii, tt in enumerate(self.targets):
-            out_dct[f"target_{ii}"] = target_array[:, ii]
+        for ii, row in enumerate(self._err._target_rows):
+            out_dct[f"target_{ii}"] = target_array[:, row]
 
         out_dct["vary"] = knob_array
         out_dct["targets"] = target_array
@@ -2468,7 +2563,7 @@ class Optimize:
         )
         self._log["hit_limits"].append("".join(["n"] * len(knobs)))
         self._log["vary_active"].append(_bool_array_to_string(self._err.mask_input))
-        self._log["target_active"].append(_bool_array_to_string(self._err.mask_output))
+        self._log["target_active"].append(_bool_array_to_string([tt.active for tt in self.targets]))
         self._log["alpha"].append(-1)
         self._log["tag"].append(tag)
         self._log["last_jac_rank"].append(-1)
@@ -2864,6 +2959,13 @@ class Optimize:
 
     @_err.setter
     def _err(self, value):
+        # Older Xtrack wrappers copy selected attributes without calling
+        # MeritFunctionForMatch.__init__. Keep the layout from the initial
+        # reading when wrapping the same targets, without rerunning actions.
+        if (isinstance(value, MeritFunctionForMatch)
+                and not hasattr(value, "_target_rows")
+                and value.targets is self._err.targets):
+            value._target_rows = self._err._target_rows
         self.solver.func = value
 
     @property
